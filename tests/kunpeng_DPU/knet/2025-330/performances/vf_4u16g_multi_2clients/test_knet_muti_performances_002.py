@@ -1,0 +1,147 @@
+# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: MulanPSL-2.0
+# THIS SOFTWARE IS PROVIDED ON AN “AS IS” BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+
+#!/usr/local/python3
+# -*- encoding: utf-8 -*-
+import pytest
+from lib.base import BaseTestCase
+from resources.DPU.system_fuc.knet.knet_api import KnetChannel
+import time
+from conftest import redis_performance_baseline
+
+
+class TestKnetMutiPerformances002(BaseTestCase):
+    """
+    description:vf直通场景，多进程进程数为2，连接数1000 性能测试
+    test_case_name: vf直通场景，多进程进程数为2，连接数1000 性能测试
+    test_case_number: knet_muti_performances_002
+    version: 1.0
+    author: TestMate
+    preconditions:
+        P1.环境cpu为920型号，网卡为sp670/680
+        P2.已安装对应网卡驱动，dpdk，redis，knet、histack包，已配置好大页内存等前置条件
+        P3.已配置好对应虚机并且进行vf直通场景组网
+        P4.host1和host2可通信组网正常
+        P5.创建虚机规格为4u16g
+    steps:
+        S1.启动knet_daemon的主进程，然后启动2个从进程端口号为6379和6380
+        S2.客户端使用redis-cli flushall 清空数据
+        S3.redis-benchmark打流，-t参数为get,-c为1000,-n为10000000,-r为1000000，查看结果
+    results:
+        E1.vm1启动服务进程+kent成功
+        E2.清除成功
+        E3.打流成功，性能达标
+    tags:
+        - pistar
+    status: enable
+    modify_records:
+    ai_tag: 26
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, init_env):
+        self.info("P1.环境cpu为920型号，网卡为sp670/680")
+        self.info("P2.已安装对应网卡驱动，dpdk，redis，knet、histack包，已配置好大页内存等前置条件")
+        self.info("P3.已配置好对应虚机并且进行vf直通场景组网")
+        self.info("P4.host1和host2可通信组网正常")
+        self.info("P5.创建虚机规格为4u16g")
+        self.server, self.client = init_env
+        # 虚机环境
+        self.assert_that(self.server.is_vm).is_equal_to(True)
+
+        self.server_channel = KnetChannel(self.server)
+        self.server_channel2 = KnetChannel(self.server)
+        self.client_channel = KnetChannel(self.client)
+        self.client_channel2 = KnetChannel(self.client)
+
+        self.knet_comm_conf = self.server_channel.knet_comm_conf
+        self.server_channel.knet_set_config(self.knet_comm_conf)
+
+        self.client_channel.knet_send_cmd("ulimit -HSn 12000")
+        self.client_channel2.knet_send_cmd("ulimit -HSn 12000")
+
+        # 测试参数配置
+        self.redis_ip = self.server_channel.int_info.ip
+        self.redis_port = self.server_channel.redis_port
+
+        numa_min = self.client_channel.int_info.numaMin
+        numa_max = self.client_channel.int_info.numaMax
+        middle = (numa_max - numa_min) // 2
+        self.client_task_set1 = f"{numa_min}-{numa_max}"
+        self.client_task_set2 = f"{numa_min}-{numa_max}"
+
+        self.platform = self.server.plateform
+
+    def test_knet_muti_performances_002(self):
+        self.info("S1.启动knet_daemon的主进程，然后启动2个从进程端口号为6379和6380")
+        self.server_channel.knet_send_cmd("knet_mp_daemon &")
+        time.sleep(5)
+        ret1 = self.server_channel.knet_start_redis_server(self.redis_ip,
+                                                           redis_port=self.redis_port)
+        ret2 = self.server_channel2.knet_start_redis_server(self.redis_ip,
+                                                            redis_port=self.redis_port + 1)
+
+        self.info("E1.vm1启动服务进程+kent成功")
+        self.assert_that(ret1).is_not_equal_to("")
+        self.assert_that(ret2).is_not_equal_to("")
+
+
+        self.info("S2.客户端使用redis-cli flushall 清空数据")
+        ret1 = self.client_channel.knet_redis_flushall(self.redis_ip, self.redis_port)
+        ret2 = self.client_channel.knet_redis_flushall(self.redis_ip, self.redis_port + 1)
+
+        self.info("E2.清除成功")
+        self.assert_that(ret1).is_equal_to(0)
+        self.assert_that(ret2).is_equal_to(0)
+
+        self.info("S3.redis-benchmark打流，-t参数为get,-c为1000,-n为10000000,-r为100000，查看结果")
+        set_perf1, set_perf2 = self.start_redis_benchmark("set")
+
+        self.info("E3.打流成功，性能达标")
+        # 计算两个客户端同时打流的平均值
+        avg_set_perf = (set_perf1 + set_perf2) / 2
+        self.assert_that(avg_set_perf).is_greater_than(redis_performance_baseline[self.platform]["set"])
+
+        # 获取get性能
+        get_perf1, get_perf2 = self.start_redis_benchmark("get")
+        avg_get_perf = (get_perf1 + get_perf2) / 2
+        self.assert_that(avg_get_perf).is_greater_than(redis_performance_baseline[self.platform]["get"])
+
+    def start_redis_benchmark(self, run_type):
+        self.client_channel.knet_redis_flushall(self.redis_ip, self.redis_port)
+        self.client_channel2.knet_redis_flushall(self.redis_ip, self.redis_port + 1)
+        self.client_channel.knet_start_redis_benchmark(self.redis_ip,
+                                                       t=run_type,
+                                                       c=1000, 
+                                                       n=10000000,
+                                                       r=100000,
+                                                       task_set=self.client_task_set1,
+                                                       redis_port=self.redis_port)
+        self.client_channel2.knet_start_redis_benchmark(self.redis_ip,
+                                                       t=run_type,
+                                                       c=1000, 
+                                                       n=10000000,
+                                                       r=100000,
+                                                       task_set=self.client_task_set2,
+                                                       redis_port=self.redis_port + 1)
+        time.sleep(30)
+
+        buff = self.client_channel.knet_recv_output(wait_time=60)
+        perf1 = self.client_channel.get_redis_performance(buff)
+        self.assert_that(perf1).is_greater_than(0)
+        buff = self.client_channel2.knet_recv_output(wait_time=60)
+        perf2 = self.client_channel2.get_redis_performance(buff)
+        self.assert_that(perf2).is_greater_than(0)
+        return perf1, perf2
+
+    def teardown_method(self):
+        self.server_channel2.knet_channel_close()
+        self.server_channel.knet_channel_stop_process()
+        self.server_channel.knet_send_cmd("pkill knet_mp_daemon")
+        time.sleep(2)
+        self.server_channel.knet_channel_close()
+        self.client_channel.knet_channel_close()
+        self.client_channel2.knet_channel_close()
