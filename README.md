@@ -51,7 +51,7 @@ DAkit_blue/
 - colorama（终端彩色输出）
 - openpyxl（测试结果 / 遥测数据读写）
 
-安装依赖：
+安装依赖
 
 ```bash
 pip install paramiko loguru colorama openpyxl
