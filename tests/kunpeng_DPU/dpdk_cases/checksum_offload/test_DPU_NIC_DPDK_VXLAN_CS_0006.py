@@ -1,0 +1,231 @@
+# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+#!/usr/local/python3
+# -*- encoding: utf-8 -*-
+import pytest
+from lib.base import BaseTestCase
+from resources.DPU.system_fuc.dpdk.dpdk_api import DpdkChannel, Scapy, Nictool
+import random
+import re
+import time
+
+
+class TestDpuNicDpdkVxlanCs0006(BaseTestCase):
+    """
+    description: VxLAN场景 外层IPv6 + 内层IPv6的tcp小包tx-csum使能校验
+    test_case_name: 外层IPV6,内层IPV6的TCP小包/UDP报文tx-csum使能校验
+    test_case_number: DPU_NIC_DPDK_VXLAN_CS_0006
+    version: 1.0
+    author: TestMate
+    preconditions:
+        P1.网卡为sp681网卡，版本更新至B081之后
+        P2.环境A部署dpdk，环境B为内核态
+        P3.环境B已安装scapy与tcpdump/tshark，环境A已安装dpdk-testpmd
+    steps:
+        S1.环境A启动testpmd，配置内层csum卸载（ip/udp/tcp/sctp）与外层csum卸载（outer-ip/outer-udp），并开启隧道解析
+        S2.配置csum转发模式、tunnel_tso 1460与port mtu 9600，启动端口与转发
+        S3.环境B设置mtu 9600，开启scapy与tcpdump
+        S4.构造外层IPv6+内层IPv6的TCP小包（checksum置为0xf）发送到环境A
+        S5.停止抓包，解析报文长度与checksum
+    results:
+        E1.发送报文正常，小包不切片
+        E2.cs重新计算之后的小包无异常(无0xf标志)，checksum全部correct
+    tags:
+        - pistar
+    status: enable
+    modify_records:
+    ai_tag: 20
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, init_env):
+        self.info("P1.网卡与版本满足要求，环境A部署dpdk，环境B为内核态")
+        self.server, self.client, self.ssh_host, self.ssh_client = init_env
+
+        self.server_channel = DpdkChannel(self.server)
+        self.server_channel1 = DpdkChannel(self.server)
+        self.client_channel = DpdkChannel(self.client)
+        self.client_channel1 = DpdkChannel(self.client)
+
+        self.Scapy = Scapy(self.client_channel)
+        self.Nictool = Nictool(self.client_channel1)
+        self.Nictool_server = Nictool(self.server_channel1)
+
+        self.info("P2.获取对端端口MAC地址")
+        self.port1_mac = self.client_channel.get_mac(self.ssh_client.port_name)
+        self.assert_that(self.port1_mac).contains(":")
+
+        self.info("P3.关闭DUT网口，PCI切用户态")
+        self.server_channel.dev_down(self.ssh_host.pf_name)
+        ret = self.server_channel.change_pci_to_igb(
+            self.ssh_host.pf_pci_num, bind_type="vfio-pci")
+        self.assert_that(ret[0]).is_equal_to(0)
+
+    def test_DPU_NIC_DPDK_VXLAN_CS_0006(self):
+        for data in observations:
+            pcap_name = data["linux_pcap_path_name"]
+
+            self.info("S1.开启testpmd")
+            ret = self.server_channel.testpmd_run(pci_No1=self.ssh_host.pf_pci_num)
+            self.assert_that(ret).is_not_none()
+
+            self.info("S1.1获取pf mac地址")
+            pf_mac = self.server_channel.testpmd_show_port(0, "info", "MAC address")
+            self.assert_that(pf_mac).contains(":")
+
+            self.info("S2.设置对端MTU值为%d" % data["mtu"])
+            ret = self.client_channel.dpdk_send_recv(
+                "ifconfig {} mtu {}".format(self.ssh_client.port_name, data["mtu"]))
+            self.assert_that("No such device" in ret).is_false()
+
+            self.info("S3.testpmd停止收包，所有端口stop，关闭端口混杂")
+            self.server_channel.testpmd_send_stop()
+            ret = self.server_channel.testpmd_port_run(data["stop_action"], "all")
+            self.assert_that(ret[0]).is_equal_to(0)
+            ret = self.server_channel.testpmd_set_promisc(0, data["off_action"])
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S4.开启隧道解析，配置内外层csum卸载")
+            ret = self.server_channel.testpmd_set_parse_tunnel(0)
+            self.assert_that(ret[0]).is_equal_to(0)
+            for para in data["offload_para"]:
+                ret = self.server_channel.testpmd_set_csum_mode(para, data["offload_mode"], 0)
+                self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S5.设置csum转发模式")
+            ret = self.server_channel.testpmd_set_mode("csum")
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S6.设置vxlan tso(mss)值")
+            ret = self.server_channel.testpmd_tso_set(data["mss"], 0, mode=data["tso_mode"])
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S7.所有端口start并设置mtu")
+            ret = self.server_channel.testpmd_port_run(data["start_action"], "all")
+            self.assert_that(ret[0]).is_equal_to(0)
+            ret = self.server_channel.testpmd_set_mtu(0, value=data["mtu"])
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S8.开启scapy，设置报文外层Eth层参数")
+            self.Scapy.run_scapy()
+            data["outer_eth_header"]["src"] = self.port1_mac
+            data["outer_eth_header"]["dst"] = pf_mac
+            outer_eth_head = self.Scapy.set_eth_header(data["outer_eth_header"])
+            self.assert_that(outer_eth_head).contains("Ether")
+
+            self.info("S8.1设置报文内层Eth层参数")
+            data["inner_eth_header"]["src"] = self.port1_mac
+            data["inner_eth_header"]["dst"] = pf_mac
+            inner_eth_head = self.Scapy.set_eth_header(data["inner_eth_header"])
+            self.assert_that(inner_eth_head).contains("Ether")
+
+            self.info("S8.2设置data参数")
+            data_head = self.Scapy.set_data_value(str(random.randint(0, 9)), data["length"])
+            self.assert_that(data_head).contains("*")
+
+            self.info("S8.3构造完整报文流")
+            pkt_header = [outer_eth_head, data["outer_ipv6_head"], data["udp_head"],
+                          data["vxlan_head"], inner_eth_head, data["inner_ipv6_head"],
+                          data["tcp_head"], data_head]
+            self.assert_that(len(pkt_header)).is_equal_to(8)
+            self.Scapy.constrct_complete_packet(pkt_header)
+
+            self.info("S9.停止收包，清理统计并开启发包功能")
+            self.server_channel.testpmd_send_stop()
+            ret = self.server_channel.testpmd_clear_port(0)
+            self.assert_that(ret[0]).is_equal_to(0)
+            time.sleep(2)
+            self.server_channel.testpmd_send_start()
+            time.sleep(2)
+
+            self.info("S10.在对端开启tcpdump")
+            self.Nictool.tcpdump(self.ssh_client.port_name, pcap_name)
+
+            self.info("S11.通过scapy发送指定数量的报文")
+            self.Scapy.send_packets(iface=self.ssh_client.port_name, count=data["send_num"])
+            time.sleep(2)
+
+            self.info("S12.在对端关闭tcpdump并解析报文长度")
+            self.Nictool.tcpdump_close()
+            len_list = self.Nictool.pcap_parse(
+                pcap_name, "frame.len", filter_str="eth.src==%s" % pf_mac)
+            self.assert_that(len_list).is_not_empty()
+
+            self.info("E1.判断报文长度是否符合预期（小包不切片）")
+            retcode, err_list = self.server_channel.message_tso_len_compare(
+                len_list, data["compare_len"])
+            self.assert_that(retcode).is_equal_to(0)
+            self.assert_that(err_list).is_empty()
+
+            self.info("S13.解析抓包报文的内外层checksum")
+            checksum_out = self.client_channel.dpdk_send_recv(
+                "tshark -r {} -d udp.port==4789,vxlan -V 2>/dev/null | grep -i checksum".format(
+                    pcap_name))
+            self.assert_that(checksum_out).is_not_none()
+            cs_list = [item.lower() for item in re.findall(r"\[(correct|incorrect)\]", checksum_out, re.IGNORECASE)]
+
+            self.info("E2.内外层checksum重新计算后全部正确")
+            self.assert_that(len(cs_list)).is_greater_than(0)
+            self.assert_that(cs_list.count("incorrect")).is_equal_to(0)
+            self.assert_that(cs_list.count("correct")).is_greater_than_or_equal_to(len(len_list))
+
+            self.info("S14.关闭testpmd")
+            self.server_channel.testpmd_quit()
+
+            self.info("S15.关闭scapy，恢复对端MTU值")
+            self.Scapy.exit_scapy()
+            ret = self.client_channel.dpdk_send_recv(
+                "ifconfig {} mtu {}".format(self.ssh_client.port_name, data["default_mtu"]))
+            self.assert_that("No such device" in ret).is_false()
+
+            self.info("S16.网卡切回内核态，检查dmesg打印")
+            ret = self.server_channel.change_pci_to_hinic(self.ssh_host.pf_pci_num)
+            self.assert_that(ret[0]).is_equal_to(0)
+            ret = self.server_channel.dmesg_check()
+            self.assert_that(ret[0]).is_equal_to(0)
+
+    def teardown_method(self):
+        for channel in (self.server_channel, self.server_channel1,
+                        self.client_channel, self.client_channel1):
+            try:
+                channel.dpdk_channel_close()
+            except Exception as err:
+                self.warning("关闭通道异常: %s", err)
+
+
+observations = [
+    {"test_sub_case": "DPU_NIC_DPDK_VXLAN_CS_0006_0001", "send_num": 1, "send_percentage": 0.12,
+     "rx_bytes": "RX-bytes", "tx_bytes": "TX-bytes", "port_stats": "stats",
+     "length": 500, "mtu": 9600, "mss": 1460, "default_mtu": 1500,
+     "pattern": "TX-errors", "rx_packets": "RX-packets",
+     "off_action": "off", "stop_action": "stop", "tso_mode": "tunnel_tso",
+     "start_action": "start", "offload_option": "outer-ip", "offload_mode": "hw", 'udp_chsum': '0000',
+     "stream_name": "vxlan_ipv6_ipv4_tcp", "compare_len": 1460 + 144,
+     "hash_type_list": ["all"],
+     "src": "",
+     "dst": "",
+     "DEFAULT_SRC_IPV6": 'fd00::8',
+     "DEFAULT_DST_IPV6": 'fd00::7',
+     "linux_pcap_path_name": r"/home/autotest/pcap/dpu_nic_dpdk_vxlan_cs_0006.pcap",
+     "tso_option": ["ON"],
+     "kword": "TUNNEL_VXLAN",
+     "outer_eth_header": {"src": "", "dst": "", "type": "0x86DD"},
+     "outer_ipv6_head": "IPv6(src='fd00::8',dst='fd00::7')",
+     "udp_head": "UDP(sport=1024,dport=4789,chksum=0xf)",
+     "vxlan_head": "VXLAN()",
+     "inner_eth_header": {"src": "", "dst": "", "type": "0x86DD"},
+     "inner_ipv6_head": "IPv6()",
+     "tcp_head": "TCP(chksum=0xf)",
+     "offload_para": ["ip", "udp", "tcp", "sctp", "outer-udp", "outer-ip"]},
+]

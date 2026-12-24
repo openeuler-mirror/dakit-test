@@ -1,0 +1,246 @@
+# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+#!/usr/local/python3
+# -*- encoding: utf-8 -*-
+import pytest
+from lib.base import BaseTestCase
+from resources.DPU.system_fuc.dpdk.dpdk_api import DpdkChannel, Scapy, Nictool
+import random
+import time
+
+
+class TestNicPoolBifurTso0003(BaseTestCase):
+    """
+    description: 多队列场景下发送IPv4 TCP报文流
+    test_case_name: 多队列场景下发送IPv4 TCP报文流
+    test_case_number: NIC_POOL_BIFUR_TSO_0003
+    version: 1.0
+    author: TestMate
+    preconditions:
+        P1.搭建端到端测试环境
+        P2.网卡初始化，成功加载驱动，网络通信正常
+    steps:
+        S1.被测网口作为Client发送端，开启TSO功能（需同时开启tx checksum校验和卸载），配置MTU为M1
+        S2.对端作为Server端，关闭LRO功能，配置MTU为最大值，配置被测网口为最大可支持队列A
+        S3.在发送端和服务端上开启抓包，发送端发送IPv4 TCP报文，构造A条流，指定L2Payload为46B/M1-1/M1+1/64K
+        S4.对比发送端原始报文和链路上报文大小，分析网卡TSO切片大小是否正确
+    results:
+        E1.切片功能正常，各个字段正确填充（包括IP头部各个字段以及TCP头部各个字段）
+        E2.无任何错包丢包情况，报文是大-大-小，尾片正确补零
+    tags:
+        - pistar
+    status: enable
+    modify_records:
+    ai_tag: 20
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, init_env):
+        self.info("P1.搭建端到端测试环境")
+        self.server, self.client, self.ssh_host, self.ssh_client = init_env
+
+        self.server_channel = DpdkChannel(self.server)
+        self.server_channel1 = DpdkChannel(self.server)
+        self.client_channel = DpdkChannel(self.client)
+        self.client_channel1 = DpdkChannel(self.client)
+
+        self.Scapy = Scapy(self.client_channel)
+        self.Nictool = Nictool(self.client_channel1)
+        self.Nictool_server = Nictool(self.server_channel1)
+
+        self.info("P2.网卡初始化，成功加载驱动，网络通信正常")
+        self.port_mac = self.ssh_client.port_pci_mac
+        self.assert_that(self.port_mac).is_not_none()
+        self.pf_mac_env = self.ssh_host.pf_pci_mac
+        self.assert_that(self.pf_mac_env).is_not_none()
+
+        self.info("P3.使能队列池化流量分叉功能")
+        ret = self.server_channel.dev_down(self.ssh_host.pf_name)
+        self.assert_that("No such device" in ret).is_false()
+        ret = self.Nictool_server.hinicadm3_traffic_bifur(self.ssh_host.pf_name, queue_num=0)
+        self.assert_that(ret).is_not_empty()
+        ret = self.Nictool_server.set_cur_combined_num(self.ssh_host.pf_name, 32)
+        self.assert_that(ret[0]).is_equal_to(0)
+        ret = self.server_channel.dev_down(self.ssh_host.pf_name)
+        self.assert_that("No such device" in ret).is_false()
+        ret = self.Nictool_server.hinicadm3_traffic_bifur(self.ssh_host.pf_name, queue_num=32)
+        self.assert_that(ret).is_not_empty()
+        ret = self.server_channel.dev_up(self.ssh_host.pf_name)
+        self.assert_that("No such device" in ret).is_false()
+        ret = self.server_channel.dpdk_send_recv(
+            "ifconfig {} mtu 9600".format(self.ssh_host.pf_name))
+        self.assert_that("No such device" in ret).is_false()
+
+        self.info("P4.对端删除ip，避免active报文影响")
+        ret = self.client_channel.dpdk_send_recv(
+            "ip -4 addr flush dev {}".format(self.ssh_client.port_name))
+        self.assert_that(ret).is_not_none()
+
+        self.info("P5.被测网卡切用户态驱动")
+        ret = self.server_channel.change_pci_to_igb(
+            self.ssh_host.pf_pci_num, bind_type="vfio-pci")
+        self.assert_that(ret[0]).is_equal_to(0)
+
+    def test_NIC_POOL_BIFUR_TSO_0003(self):
+        port_id = 0
+        for data in observations:
+            self.pcap_client_name = data["linux_pcap_path_name"]
+
+            self.info("S1.开启testpmd，获取pf mac地址")
+            ret = self.server_channel.testpmd_start_for_bifur(
+                pci_No1=self.ssh_host.pf_pci_num, rxq=8, txq=8, nb_cores=8, start=False)
+            self.assert_that(ret[0]).is_equal_to(0)
+            pf_mac = self.server_channel.testpmd_show_port(port_id, pattern="MAC address")
+            self.assert_that(pf_mac).is_not_empty()
+
+            self.info("S2.设置对端MTU值为{}，关闭对端lro和gro".format(data["mtu"]))
+            ret = self.client_channel.dpdk_send_recv(
+                "ifconfig {} mtu {}".format(self.ssh_client.port_name, data["mtu"]))
+            self.assert_that("No such device" in ret).is_false()
+            ret = self.Nictool.ethtool_set_feature(self.ssh_client.port_name, "lro", "off")
+            self.assert_that(ret[0]).is_equal_to(0)
+            ret = self.Nictool.ethtool_set_feature(self.ssh_client.port_name, "gro", "off")
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            for option in data["tso_option"]:
+                self.info("S3.testpmd停止收包，所有端口stop，关闭端口混杂")
+                self.server_channel.testpmd_send_stop()
+                ret = self.server_channel.testpmd_port_run(data["stop_action"], "all")
+                self.assert_that(ret[0]).is_equal_to(0)
+                ret = self.server_channel.testpmd_set_promisc(port_id, data["off_action"])
+                self.assert_that(ret[0]).is_equal_to(0)
+
+                self.info("S4.设置csum outer-ip模式为hw与csum转发模式")
+                ret = self.server_channel.testpmd_set_csum_mode(
+                    data["offload_option"], data["offload_mode"], port_id)
+                self.assert_that(ret[0]).is_equal_to(0)
+                ret = self.server_channel.testpmd_set_mode("csum")
+                self.assert_that(ret[0]).is_equal_to(0)
+
+                if option == "ON":
+                    self.info("S5.option为ON时设置tso(mss)值")
+                    ret = self.server_channel.testpmd_tso_set(data["mss"], port_id)
+                    self.assert_that(ret[0]).is_equal_to(0)
+
+                self.info("S6.开启scatter，所有端口start，下发fdir规则")
+                ret = self.server_channel.testpmd_port_config(
+                    port_id=port_id, option="rx_offload scatter", value="on")
+                self.assert_that(ret[0]).is_equal_to(0)
+                ret = self.server_channel.testpmd_port_run(data["start_action"], "all")
+                self.assert_that(ret[0]).is_equal_to(0)
+                ret = self.server_channel.flow_create_rss_message_type_rules(
+                    port_id=0, num=data["flow_rule"], flow_type="fdir", queue_num="3")
+                self.assert_that(ret[0]).is_equal_to(0)
+
+                self.info("S7.开启scapy，设置报文外层Eth层参数")
+                self.Scapy.run_scapy()
+                data["outer_eth_header"]["src"] = self.port_mac
+                data["outer_eth_header"]["dst"] = self.pf_mac_env
+                outer_eth_head = self.Scapy.set_eth_header(data["outer_eth_header"])
+                self.assert_that(outer_eth_head).is_not_empty()
+
+                self.info("S8.设置外层IP层、内层TCP层参数")
+                outer_ip_head = self.Scapy.set_ip_header(data["outer_ip_header"])
+                self.assert_that(outer_ip_head).is_not_empty()
+                data["tcp_header"]["flags"] = "0x0010"
+                tcp_head = self.Scapy.set_tcp_header(data["tcp_header"])
+                self.assert_that(tcp_head).is_not_empty()
+
+                self.info("S9.设置data参数，构造完整报文流")
+                data_len = data["length"] - 14 - 20 - 20
+                data_head = self.Scapy.set_data_value(str(random.randint(0, 9)), data_len)
+                self.assert_that(data_head).is_not_empty()
+                pkt_header = [outer_eth_head, outer_ip_head, tcp_head, data_head]
+                self.Scapy.constrct_complete_packet(pkt_header)
+                self.assert_that(pkt_header).is_not_empty()
+
+                self.info("S10.在对端开启tcpdump")
+                self.Nictool.tcpdump(self.ssh_client.port_name, self.pcap_client_name)
+
+                self.info("S11.发包前清理统计信息，开启发包功能")
+                ret = self.server_channel.testpmd_clear_port(port_id)
+                self.assert_that(ret[0]).is_equal_to(0)
+                time.sleep(2)
+                self.server_channel.testpmd_send_start()
+                time.sleep(3)
+
+                self.info("S12.通过scapy发送指定数量的报文")
+                self.Scapy.send_packets(iface=self.ssh_client.port_name,
+                                        count=data["send_num"])
+                time.sleep(2)
+
+                self.info("E1.读取发送后的rx packets数量统计")
+                rx_packet_num = self.server_channel.testpmd_show_port(
+                    port_id, data["port_stats"], data["rx_packets"])
+                self.assert_that(rx_packet_num).is_equal_to(data["send_num"])
+
+                self.info("S13.在对端关闭tcpdump并解析报文长度")
+                self.Nictool.tcpdump_close()
+                len_list = self.Nictool.pcap_parse(
+                    self.pcap_client_name, "frame.len",
+                    filter_str="eth.src==%s" % pf_mac)
+                self.assert_that(len_list).is_not_empty()
+
+                retcode, err_list = self.server_channel.message_tso_len_compare(
+                    len_list, data["mss"])
+                if option == "ON":
+                    self.info("E2.option为ON时判断报文长度是否符合预期（切片）")
+                    self.assert_that(retcode).is_equal_to(0)
+                else:
+                    self.info("E3.option不为ON时判断报文长度是否符合预期（不切片）")
+                    self.assert_that(retcode).is_not_equal_to(0)
+
+            self.info("S14.关闭testpmd")
+            self.server_channel.testpmd_quit()
+
+            self.info("S15.关闭scapy，恢复对端MTU值及lro/gro")
+            self.Scapy.exit_scapy()
+            ret = self.client_channel.dpdk_send_recv(
+                "ifconfig {} mtu {}".format(self.ssh_client.port_name, data["default_mtu"]))
+            self.assert_that("No such device" in ret).is_false()
+            ret = self.Nictool.ethtool_set_feature(self.ssh_client.port_name, "lro", "on")
+            self.assert_that(ret[0]).is_equal_to(0)
+            ret = self.Nictool.ethtool_set_feature(self.ssh_client.port_name, "gro", "on")
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S16.网卡切回内核态，检查dmesg打印")
+            ret = self.server_channel.change_pci_to_hinic(self.ssh_host.pf_pci_num)
+            self.assert_that(ret[0]).is_equal_to(0)
+            ret = self.server_channel.dmesg_check()
+            self.assert_that(ret[0]).is_equal_to(0)
+
+    def teardown_method(self):
+        for channel in (self.server_channel, self.server_channel1,
+                        self.client_channel, self.client_channel1):
+            try:
+                channel.dpdk_channel_close()
+            except Exception as err:
+                self.warning("关闭通道异常: %s", err)
+
+
+observations = [
+    {"sub_testcase": "NIC_POOL_BIFUR_TSO_0003_0001", "send_num": 1, "send_percentage": 50,
+     "rx_bytes": "RX-bytes", "tx_bytes": "TX-bytes", "queue_num": 4, "default_mtu": 1500,
+     "length": 9000, "port_stats": "stats", "port_xstats": "xstats",
+     "rx_packets": "RX-packets",
+     "mss": 1460, "mtu": 9600, "offload_option": "outer-ip", "offload_mode": "hw",
+     "start_action": "start", "stop_action": "stop", "off_action": "off", "stream_name": "TCP_TSO",
+     "flow_rule": "ipv4 src is  / tcp",
+     "outer_eth_header": {"src": "", "dst": ""},
+     "outer_ip_header": {"version": "4", 'src': "", "dst": "",
+                         "proto": 6, "chksum": None, "len": 9000 - 14},
+     "tcp_header": {"flags": "0x0010"},
+     "linux_pcap_path_name": r"/home/pcap/tes_config/DPDK_NIC_LLT_OFFLOAD_TSO_FUNC_101.pcap",
+     "tso_option": ["OFF", "ON"]}
+]

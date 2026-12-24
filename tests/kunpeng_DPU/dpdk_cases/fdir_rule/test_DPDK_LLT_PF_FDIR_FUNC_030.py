@@ -1,0 +1,214 @@
+# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+#!/usr/local/python3
+# -*- encoding: utf-8 -*-
+import pytest
+from lib.base import BaseTestCase
+from resources.DPU.system_fuc.dpdk.dpdk_api import DpdkChannel, Scapy, Nictool
+import time
+import random
+
+ETH_HEADERLEN = 14
+IPV6_HEADERLEN = 40
+ICMP_HEADERLEN = 8
+
+
+class TestDpdkLltPfFdirFunc030(BaseTestCase):
+    """
+    description: 普通报文支持eth + ipv6 + icmp规则添加和删除测试（dip + sip + icmp）
+    test_case_name: 普通报文支持eth + ipv6 + icmp规则添加和删除测试（dip + sip + icmp）
+    test_case_number: DPDK_LLT_PF_FDIR_FUNC_030
+    version: 1.0
+    author: TestMate
+    preconditions:
+        P1.搭建端到端环境，网卡进行初始化
+        P2.驱动成功加载，网络通信正常
+        P3.启动testpmd，停止testpmd收包
+        P4.关闭混杂模式
+    steps:
+        S1.设置testpmd工作模式为rxonly
+        S2.驱动设备添加DIP+ICMPV6规则，查看mac表规则是否一致，发送特定报文并检查是否接收到报文，清除所有报文
+        S3.驱动设备删除DIP+ICMPV6规则，查看mac表规则是否一致，发送特定报文并检查是否接收到报文，清除所有报文
+        S4.退出testpmd工具
+    results:
+        E1.设置成功
+        E2.mac表规则一致，规则队列接收到报文
+        E3.规则删除后mac表无对应key，报文不再上送规则队列
+        E4.退出成功
+    tags:
+        - pistar
+    status: enable
+    modify_records:
+    ai_tag: 20
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, init_env):
+        self.info("P1.搭建端到端环境，网卡初始化，驱动加载正常，启动testpmd并停止收包")
+        self.server, self.client, self.ssh_host, self.ssh_client = init_env
+
+        self.server_channel = DpdkChannel(self.server)
+        self.server_channel1 = DpdkChannel(self.server)
+        self.client_channel = DpdkChannel(self.client)
+        self.client_channel1 = DpdkChannel(self.client)
+
+        self.Scapy = Scapy(self.client_channel)
+        self.Nictool = Nictool(self.client_channel1)
+        self.Nictool_server = Nictool(self.server_channel1)
+
+        self.info("P2.获取本端与对端服务器MAC地址")
+        self.pf_mac = self.server_channel.get_mac(self.ssh_host.pf_name)
+        self.assert_that(self.pf_mac).is_not_empty()
+        self.peer_mac = self.client_channel.get_mac(self.ssh_client.port_name)
+        self.assert_that(self.peer_mac).is_not_empty()
+
+        self.info("P3.pci切用户态")
+        self.server_channel.dev_down(self.ssh_host.pf_name)
+        self.assert_that(self.server_channel.change_pci_to_igb(
+            self.ssh_host.pf_pci_num, bind_type="vfio-pci")[0]).is_equal_to(0)
+
+    def test_DPDK_LLT_PF_FDIR_FUNC_030(self):
+        for data in observations:
+            self.info("S1.1开启testpmd 并停止收包")
+            retstr = self.server_channel.testpmd_run(dpdk_version="21.11",
+                                                     pci_No1=self.ssh_host.pf_pci_num,
+                                                     rxq=16, txq=16)
+            self.assert_that(retstr).contains("testpmd>")
+            self.server_channel.testpmd_send_stop()
+
+            self.info("S1.2关闭混杂模式")
+            self.assert_that(self.server_channel.testpmd_set_promisc("all", "off")[0]).is_equal_to(0)
+
+            self.info("S1.3设置testpmd工作模式为rxonly")
+            self.assert_that(self.server_channel.testpmd_set_mode(data["option2"])[0]).is_equal_to(0)
+
+            for i in range(2):
+                if i == 0:
+                    expect_info = data["hinicadm_table_check_info"]
+                    self.info("S2.1将设备驱动起来并添加DIP+ICMPV6规则")
+                    retcode, rule = self.server_channel.flow_create_rules_refer_l4proto(
+                        num="ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", sip='fd00::3',
+                        dip='fd00::4', queue_num=data["queue_num"], ip_type="ipv6",
+                        l4_proto=58, src=data["src"])
+                    self.assert_that(retcode).is_equal_to(0)
+                else:
+                    expect_info = "NO key"
+                    self.info("S3.1删除相应的规则")
+                    retcode, ret_str = self.server_channel.flow_del_message_type_rules()
+                    self.assert_that(retcode).is_equal_to(0)
+
+                self.info("S2.2新服务器窗口查看mac表")
+                retcode, fdir_info = self.server_channel.get_table_mac_info(
+                    self.ssh_host.pf_hinic, rule=rule)
+                self.assert_that(retcode).is_equal_to(0)
+
+                self.info("E1.判断mac表规则是否一致")
+                self.assert_that(
+                    self.server_channel.check_fdir(fdir_info, expect_info)[0]).is_equal_to(0)
+
+                self.info("S2.3开启scapy")
+                self.Scapy.run_scapy()
+
+                self.info("S2.4设置报文Eth层参数")
+                data["eth_header"]["src"] = self.peer_mac
+                data["eth_header"]["dst"] = self.pf_mac
+                eth_head = self.Scapy.set_eth_header(data["eth_header"])
+                self.assert_that(eth_head).contains("Ether(")
+
+                self.info("S2.5设置IPV6层参数")
+                data["ipv6_header"]["src"] = data["IPv6_srcAddr"]
+                data["ipv6_header"]["dst"] = data["IPv6_destAddr"]
+                ipv6_head = self.Scapy.set_ipv6_header(data["ipv6_header"])
+                self.assert_that(ipv6_head).contains("IPv6(")
+
+                self.info("S2.6设置icmpv6层参数")
+                icmpv6_reply = self.Scapy.set_icmpv6_request(data["icmpv6_header"])
+                self.assert_that(icmpv6_reply).contains("ICMPv6EchoRequest(")
+
+                self.info("S2.7设置data参数")
+                data_len = data["length"] - ETH_HEADERLEN - IPV6_HEADERLEN - ICMP_HEADERLEN
+                data_head = self.Scapy.set_data_value(str(random.randint(0, 9)), data_len)
+                self.assert_that(data_head).is_not_none()
+
+                self.info("S2.8构造完整报文")
+                pkt_header = [eth_head, ipv6_head, icmpv6_reply, data_head]
+                self.Scapy.constrct_complete_packet(pkt_header)
+                self.assert_that(len(pkt_header)).is_equal_to(4)
+
+                self.info("S2.9通过scapy发送指定数量的报文")
+                self.Scapy.send_packets(iface=self.ssh_client.port_name, count=data["send_num"])
+                time.sleep(3)
+
+                self.info("E2.查询最后队列是否接收到报文")
+                rx_packets = self.server_channel.testpmd_show_port(
+                    data["PORT_ID"], data["port_stats"], 'rx_q%s_*packets' % data["queue_num"])
+                if i == 0:
+                    self.assert_that(rx_packets).is_equal_to(data["send_num"])
+                else:
+                    self.assert_that(rx_packets).is_equal_to(0)
+
+                self.info("S2.10清除所有报文")
+                self.assert_that(self.server_channel.testpmd_clear_port_xstats(
+                    data["PORT_ID"])[0]).is_equal_to(0)
+
+            self.info("S4.退出testpmd工具")
+            self.server_channel.testpmd_quit()
+
+            self.info("S4.1网卡切内核态")
+            self.assert_that(self.server_channel.change_pci_to_hinic(
+                self.ssh_host.pf_pci_num)[0]).is_equal_to(0)
+
+            self.info("E4.检查dmesg打印")
+            self.assert_that(self.server_channel.dmesg_check()[0]).is_equal_to(0)
+
+    def teardown_method(self):
+        for channel in (self.server_channel, self.server_channel1,
+                        self.client_channel, self.client_channel1):
+            try:
+                channel.dpdk_channel_close()
+            except Exception as err:
+                self.warning("关闭通道异常: %s", err)
+
+
+# ------------------------------------------------------------用例描述信息------------------------------------------------
+TESTCASE_FEATURE = "DPDK_NIC"
+TESTCASE_NAME = "普通报文支持eth + ipv6 + icmp规则添加和删除测试（dip + sip + icmp）"
+TESTCASE_NUMBER = ["DPDK_LLT_PF_FDIR_FUNC_030"]
+TESTCASE_TOPOLOGY = 5
+# ----------------------------------------------------------测试用例样本点变量---------------------------------------------
+MESSAGE = ["TCP", "UDP", "ICMP"]
+
+
+observations = [
+            {"sub_testcase": TESTCASE_NUMBER[0] + "_0001", "path": "/home/workspace/tools/",
+             "IPv6_destAddr": "fd00::4", "IPv6_srcAddr": "fd00::3",
+             "extpci": "0000:06:00.0", "option2": "rxonly", "devname": "hinic0",
+             "stream_name": "DPDK_NIC_LLT_FDIR_DIP_ICMP_02",
+             "send_num": 100, "speed_rate": 20, "time_sleep": 5, "PORT_ID": "all", "port_stats": "xstats", "eth": "eth2",
+             "num": "8", "pci1": "0000:06:00.0", "src": 2,
+             "message_type": "proto mask 0xff proto spec 1",
+             "message_type_1": "icmp",
+             "length": 1514, 'queue_num': '15',
+             'hinicadm_table_check': ['key_info:ipv6_flag=0x1', 'key_info:ipv6_key0=0x3000', 'key_info:protocol=0x3a',
+                                      'key_info:ipv6_key7=0x3',
+                                      'dpi action=0xf'],
+             'hinicadm_table_check_info': ['key_info:ipv6_flag=0x1', 'key_info:src_ipv6_key0=0x3000',
+                                           'key_info:dst_ipv6_key0=0x3000', 'key_info:src_ipv6_key7=0x2',
+                                           'key_info:protocol=0x3a', 'key_info:dst_ipv6_key7=0x3',
+                                           'fdir q_id=0xf'],
+             'eth_header': {"src": "", "dst": "ff:ff:ff:ff:ff:ff", "type": "0x86dd"},
+             'ipv6_header': {"version": "6", "nh": 58, "plen": 1460},
+             "icmpv6_header": {},
+             },
+        ]

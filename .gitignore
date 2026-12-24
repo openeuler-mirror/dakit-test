@@ -1,0 +1,7 @@
+.codegraph/
+.opencode/
+.testagent/
+.vscode/
+cmake-build-debug
+__pycache__/
+mg.exe

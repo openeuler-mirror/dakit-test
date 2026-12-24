@@ -1,0 +1,183 @@
+# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+#!/usr/local/python3
+# -*- encoding: utf-8 -*-
+import pytest
+from lib.base import BaseTestCase
+from resources.DPU.system_fuc.dpdk.dpdk_api import DpdkChannel, Scapy, Nictool
+import time
+
+
+class TestDpdkLltPfFdirFunc240(BaseTestCase):
+    """
+    description: VRRP报文规则添加和删除测试
+    test_case_name: VRRP报文规则添加和删除测试
+    test_case_number: DPDK_LLT_PF_FDIR_FUNC_240
+    version: 1.0
+    author: TestMate
+    preconditions:
+        P1.搭建端到端环境，网卡进行初始化
+        P2.驱动成功加载，网络通信正常
+        P3.启动testpmd
+        P4.开启混杂模式
+    steps:
+        S1.设置testpmd工作模式为rxonly
+        S2.驱动设备下发VRRP规则命令，发送特定报文，检测是否接收到报文。然后清除所有报文
+        S3.驱动设备删除VRRP规则命令，发送特定报文，检测是否接收到报文。然后清除所有报文
+        S4.退出testpmd工具
+    results:
+        E1.设置成功
+        E2.接收到报文，过程正确
+    tags:
+        - pistar
+    status: enable
+    modify_records:
+    ai_tag: 20
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, init_env):
+        self.info("P1.搭建端到端环境，网卡进行初始化，驱动加载且网络通信正常")
+        self.server, self.client, self.ssh_host, self.ssh_client = init_env
+
+        self.server_channel = DpdkChannel(self.server)
+        self.server_channel1 = DpdkChannel(self.server)
+        self.client_channel = DpdkChannel(self.client)
+        self.client_channel1 = DpdkChannel(self.client)
+
+        self.Scapy = Scapy(self.client_channel)
+        self.Nictool = Nictool(self.client_channel1)
+        self.Nictool_server = Nictool(self.server_channel1)
+
+        self.info("P2.获取本端与对端MAC地址")
+        self.pf_mac = self.server_channel.get_mac(self.ssh_host.pf_name)
+        self.client_mac = self.client_channel.get_mac(self.ssh_client.port_name)
+        self.assert_that(self.pf_mac).contains(":")
+        self.assert_that(self.client_mac).contains(":")
+
+        self.info("P3.网口down后PCI切用户态")
+        self.server_channel.dev_down(self.ssh_host.pf_name)
+        ret = self.server_channel.change_pci_to_igb(self.ssh_host.pf_pci_num, bind_type="vfio-pci")
+        self.assert_that(ret[0]).is_equal_to(0)
+
+    def test_DPDK_LLT_PF_FDIR_FUNC_240(self):
+        for data in observations:
+            self.info("S1.开启testpmd，停止收包并开启混杂模式")
+            ret = self.server_channel.testpmd_run(pci_No1=self.ssh_host.pf_pci_num, rxq=16, txq=16)
+            self.assert_that(ret).is_not_none()
+            self.server_channel.testpmd_send_stop()
+            ret = self.server_channel.testpmd_set_promisc("all", "on")
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S1.1设置testpmd工作模式为rxonly")
+            ret = self.server_channel.testpmd_set_mode(data["option2"])
+            self.assert_that(ret[0]).is_equal_to(0)
+
+            for i in range(2):
+                self.info("S2.清空xstats并读取收包前队列计数")
+                self.server_channel.testpmd_clear_port_xstats(data["PORT_ID"])
+                rx_before = self.server_channel.testpmd_show_port(
+                    data["PORT_ID"], data["port_stats"], "rx_q15_packets")
+                self.assert_that(rx_before).is_not_none()
+
+                if i == 0:
+                    info_value = data["hinicadm_table_check_info"]
+                    self.info("S2.1将设备驱动起来并下发VRRP的规则命令")
+                    ret, rule = self.server_channel.flow_create_message_type_rules(
+                        num=data["num"], message_type=data["message_type"],
+                        queue_num=data["queue_num"], table_type="math")
+                    self.assert_that(ret).is_equal_to(0)
+                else:
+                    info_value = "NO key"
+                    self.info("S3.1删除相应的规则")
+                    ret, ret_str = self.server_channel.flow_del_message_type_rules()
+                    self.assert_that(ret).is_equal_to(0)
+
+                self.info("S2.2新服务器窗口查看mac表")
+                ret, fdir_info = self.Nictool_server.get_table_mac_info(
+                    self.ssh_host.pf_hinic, rule=rule)
+                self.assert_that(ret).is_equal_to(0)
+
+                self.info("S2.3判断mac表规则是否一致")
+                ret, ret_str = self.Nictool_server.check_fdir(fdir_info, info_value)
+                self.assert_that(ret).is_equal_to(0)
+
+                self.info("S2.4 testpmd开启收包功能")
+                self.server_channel.testpmd_send_start()
+
+                self.info("S2.5启动scapy")
+                self.Scapy.run_scapy()
+
+                self.info("S2.6设置报文Eth层参数")
+                data["eth_header"]["src"] = self.client_mac
+                data["eth_header"]["dst"] = self.pf_mac
+                eth_head = self.Scapy.set_eth_header(data["eth_header"])
+
+                self.info("S2.7设置IP层参数")
+                ipv4_head = self.Scapy.set_ip_header(data["ipv4_header"])
+
+                self.info("S2.8设置VRRP层参数")
+                vrrp_head = self.Scapy.set_vrrp_header(data["vrrp_header"])
+
+                self.info("S2.9构造完整报文流")
+                pkt_header = [eth_head, ipv4_head, vrrp_head]
+                ret = self.Scapy.constrct_complete_packet(pkt_header)
+                self.assert_that(ret[0]).is_equal_to(0)
+
+                self.info("S2.10通过scapy发送指定数量的报文")
+                self.Scapy.send_packets(iface=self.ssh_client.port_name, count=data["send_num"])
+                time.sleep(2)
+
+                self.info("E1.查询最后队列接收报文数，取收包前后差值")
+                rx_after = self.server_channel.testpmd_show_port(
+                    data["PORT_ID"], data["port_stats"], "rx_q15_packets")
+                rx_delta = rx_after - rx_before
+                if i == 0:
+                    self.assert_that(rx_delta).is_equal_to(data["send_num"])
+                else:
+                    self.assert_that(rx_delta).is_equal_to(0)
+
+                self.info("S2.11清除所有报文")
+                ret = self.server_channel.testpmd_clear_port_xstats(data["PORT_ID"])
+                self.assert_that(ret[0]).is_equal_to(0)
+
+            self.info("S4.退出testpmd工具")
+            self.server_channel.testpmd_quit()
+
+        self.info("S5.网卡切内核态并检查dmesg打印")
+        ret = self.server_channel.change_pci_to_hinic(self.ssh_host.pf_pci_num)
+        self.assert_that(ret[0]).is_equal_to(0)
+        ret = self.server_channel.dmesg_check()
+        self.assert_that(ret[0]).is_equal_to(0)
+
+    def teardown_method(self):
+        for channel in (self.server_channel, self.server_channel1,
+                        self.client_channel, self.client_channel1):
+            try:
+                channel.dpdk_channel_close()
+            except Exception as err:
+                self.warning("关闭通道异常: %s", err)
+
+
+observations = [
+    {"sub_testcase": "DPDK_LLT_PF_FDIR_FUNC_240_0001", "path": "/home/workspace/tools/",
+     "option2": "rxonly", "devname": "hinic0", "stream_name": "DPDK_NIC_LLT_FDIR_DIP_VXLAN_DPORT_03",
+     "send_num": 100, "speed_rate": 20, "time_sleep": 5, "PORT_ID": "all", "port_stats": "xstats", "eth": "eth2",
+     "num": "/ ipv4 proto mask 0xff proto spec 112", "message_type": "", "length": 60, 'queue_num': '15',
+     'hinicadm_table_check_info': ['key_info:protocol=0x70', 'fdir q_id=0xf'],
+     'eth_header': {"src": "", "dst": "ff:ff:ff:ff:ff:ff"},
+     'ipv4_header': {"version": "4", "proto": 112, "len": 46},
+     "vrrp_header": {},
+     }
+]
