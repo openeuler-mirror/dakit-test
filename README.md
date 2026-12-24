@@ -86,7 +86,6 @@ class DemoFunc0001(KunpengTestCase):
 ## 用例覆盖范围
 
 - **DPDK**：testpmd 流规则下发与查询、hairpin 自转发 / 配对转发、QinQ 双层 VLAN、qpool 队列池等。
-- **KNET**：零拷贝、cothread、bond / 分叉、jumbo frame、多进程与可靠性、统计信息持久化、遥测（连接 / epoll / 流表 / 队列 / 带宽与包率 / 队列分配等）。
 
 ## License
 
